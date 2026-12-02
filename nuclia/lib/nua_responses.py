@@ -271,6 +271,16 @@ class ChatModel(BaseModel):
         description="Whether to enable image generation in the response.",
     )
 
+    multilingual_no_context: bool = Field(
+        default=False,
+        description=(
+            "Internal / gradual rollout. When enabled, instructs the model to reply "
+            'with "Not enough data to answer this." in the same language as the '
+            "user's question when the provided context is insufficient, and enables "
+            "multilingual NO_CONTEXT detection."
+        ),
+    )
+
     @pydantic.model_validator(mode="after")
     def validate_model(self) -> Self:
         if self.prefer_markdown is True and self.json_schema is not None:
