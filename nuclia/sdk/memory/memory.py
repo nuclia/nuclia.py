@@ -2,13 +2,13 @@ from __future__ import annotations
 
 import logging
 import uuid
+from datetime import datetime
 from typing import Any, AsyncIterator, Iterator, cast, overload
 
 from nuclia_models.worker.proto import (
     ApplyTo,
     DataAugmentation,
     EntityDefinition,
-    Filter,
     GraphExtractionExample,
     LLMConfig,
     MemoryOperation,
@@ -57,6 +57,7 @@ from nuclia.sdk.memory.utils import (
     _build_entry_message,
     _build_graph_search_request,
     _build_list_resources_catalog_request,
+    _build_memory_task_filter,
     _build_recall_find_request,
     _delete_conversation_message,
     _delete_resource_field,
@@ -113,6 +114,7 @@ class NucliaMemory:
         graph_extraction: bool | None = None,
         entity_defs: list[EntityDefinition] | None = None,
         examples: list[GraphExtractionExample] | None = None,
+        labels: list[str] | None = None,
         overwrite: bool = False,
         **kwargs,
     ) -> None:
@@ -120,8 +122,12 @@ class NucliaMemory:
 
         This method should be called once before using the memory to make sure
         the required background task is set up in the KB.
+
+        ``labels`` (``"labelset/label"``) restricts the task to conversation
+        fields of resources carrying any of those labels, so other conversation
+        fields in the KB are not processed as memory entries.
         """
-        kb_tasks = self.tasks.list()
+        kb_tasks = self.tasks.list(ndb=kwargs["ndb"])
         existing_task = next(
             (task for task in kb_tasks.configs if task.task.name == TaskName.MEMORY),
             None,
@@ -129,15 +135,13 @@ class NucliaMemory:
         if existing_task is None:
             # Configure the memory task for the first time
             self.tasks.start(
+                ndb=kwargs["ndb"],
                 task_name=TaskName.MEMORY,
                 apply=ApplyOptions.NEW,
                 parameters=DataAugmentation(
                     name=self.task_ident,
                     on=ApplyTo.FIELD,
-                    filter=Filter(
-                        field_types=[FieldTypeName.CONVERSATION.abbreviation()],
-                        apply_to_agent_generated_fields=False,
-                    ),
+                    filter=_build_memory_task_filter(labels),
                     operations=[
                         Operation(
                             memory=MemoryOperation(
@@ -162,7 +166,8 @@ class NucliaMemory:
                 or examples is not None
             )
             llm_changes = llm_config is not None
-            if not op_changes and not llm_changes:
+            filter_changes = labels is not None
+            if not op_changes and not llm_changes and not filter_changes:
                 # Nothing to update, so we can skip the update
                 return
             # Check if the existing task has the same parameters
@@ -178,6 +183,7 @@ class NucliaMemory:
                 )
             )
             llm = llm_config or LLMConfig()
+            task_filter = _build_memory_task_filter(labels)
             existing_params = existing_task.parameters
             assert (
                 existing_params is not None and len(existing_params.operations) == 1
@@ -187,6 +193,8 @@ class NucliaMemory:
                 and existing_params.operations[0] != op
                 or llm_changes
                 and existing_params.llm != llm
+                or filter_changes
+                and existing_params.filter != task_filter
             ):
                 if not overwrite:
                     raise ValueError(
@@ -199,7 +207,10 @@ class NucliaMemory:
                         new_params.operations = [op]
                     if llm_changes:
                         new_params.llm = llm
+                    if filter_changes:
+                        new_params.filter = task_filter
                     self.tasks.update(
+                        ndb=kwargs["ndb"],
                         task_id=existing_task.id,
                         task_name=TaskName.MEMORY,
                         parameters=new_params,
@@ -218,6 +229,7 @@ class NucliaMemory:
         ruuid, rslug = _uuid_or_slug(resource)
         try:
             ndbresource: NDBResource = self.kb.resource.get(
+                ndb=kwargs["ndb"],
                 rid=ruuid,
                 slug=rslug,
                 show=[ResourceProperties.BASIC.value, ResourceProperties.ERRORS.value],
@@ -375,7 +387,7 @@ class NucliaMemory:
                 "Deleting an entire resource is irreversible. To confirm, set confirm=True."
             )
         try:
-            self.kb.resource.delete(rid=ruuid, slug=rslug)
+            self.kb.resource.delete(ndb=kwargs["ndb"], rid=ruuid, slug=rslug)
         except NotFoundError:
             raise ResourceNotFoundError(f"resource '{resource}' not found.")
 
@@ -401,29 +413,30 @@ class NucliaMemory:
             update_resource_args["title"] = title
         if summary:
             update_resource_args["summary"] = summary
-        if texts or urls:
-            if texts:
-                update_resource_args["texts"] = {
-                    fid: TextField(
-                        body=text,
-                        format=TextFormat.PLAIN,
-                    )
-                    for fid, text in texts.items()
-                }
-            if urls:
-                update_resource_args["links"] = {
-                    fid: LinkField(
-                        uri=url,
-                    )
-                    for fid, url in urls.items()
-                }
-            self.kb.resource.update(**update_resource_args)
+        if texts:
+            update_resource_args["texts"] = {
+                fid: TextField(
+                    body=text,
+                    format=TextFormat.PLAIN,
+                )
+                for fid, text in texts.items()
+            }
+        if urls:
+            update_resource_args["links"] = {
+                fid: LinkField(
+                    uri=url,
+                )
+                for fid, url in urls.items()
+            }
+        if update_resource_args.keys() - base_args.keys():
+            self.kb.resource.update(ndb=kwargs["ndb"], **update_resource_args)
         if file_paths:
             if ruuid is None:
-                ndbresource = self.kb.resource.get(slug=rslug)
+                ndbresource = self.kb.resource.get(ndb=kwargs["ndb"], slug=rslug)
                 ruuid = ndbresource.id
             for fid, path in file_paths.items():
                 self.upload.file(
+                    ndb=kwargs["ndb"],
                     path=path,
                     rid=ruuid,
                     field_id=fid,
@@ -463,10 +476,11 @@ class NucliaMemory:
                 )
                 for fid, url in urls.items()
             }
-        resource_id = self.kb.resource.create(**create_args)
+        resource_id = self.kb.resource.create(ndb=kwargs["ndb"], **create_args)
         if file_paths is not None:
             for fid, path in file_paths.items():
                 self.upload.file(
+                    ndb=kwargs["ndb"],
                     path=path,
                     rid=resource_id,
                     field=fid,
@@ -486,6 +500,7 @@ class NucliaMemory:
         reasoning: str | None = None,
         metadata: dict | None = None,
         entry_id: str | None = None,
+        timestamp: datetime | None = None,
         **kwargs,
     ) -> str:
         """Add a memory entry to a specific resource.
@@ -506,6 +521,8 @@ class NucliaMemory:
             Optional metadata dictionary to attach to the memory entry.
         entry_id:
             Optional custom entry ID. A random ID is generated if not provided.
+        timestamp:
+            Optional entry timestamp. Defaults to the current UTC time.
         """
         ...
 
@@ -519,6 +536,8 @@ class NucliaMemory:
         reasoning: str | None = None,
         metadata: dict | None = None,
         entry_id: str | None = None,
+        timestamp: datetime | None = None,
+        resource_labels: list[str] | None = None,
         **kwargs,
     ) -> str:
         """Add a global memory entry (not tied to any specific resource).
@@ -537,6 +556,11 @@ class NucliaMemory:
             Optional metadata dictionary to attach to the memory entry.
         entry_id:
             Optional custom entry ID. A random ID is generated if not provided.
+        timestamp:
+            Optional entry timestamp. Defaults to the current UTC time.
+        resource_labels:
+            Optional labels (``"labelset/label"``) applied to the session's
+            global-entries resource when it is first created.
         """
         ...
 
@@ -551,6 +575,8 @@ class NucliaMemory:
         reasoning: str | None = None,
         metadata: dict | None = None,
         entry_id: str | None = None,
+        timestamp: datetime | None = None,
+        resource_labels: list[str] | None = None,
         **kwargs,
     ) -> str:
         entry_id = entry_id or str(uuid.uuid4())
@@ -561,14 +587,14 @@ class NucliaMemory:
             ruuid, rslug = _uuid_or_slug(resource)
         else:
             ruuid = None
-            rslug = _ensure_global_entries_resource(ndb, session_id)
+            rslug = _ensure_global_entries_resource(ndb, session_id, resource_labels)
         entry_content = EntryContent(
             text=text,
             reasoning=reasoning,
             context=context,
             metadata=metadata,
         )
-        message = _build_entry_message(entry_id, entry_content)
+        message = _build_entry_message(entry_id, entry_content, timestamp)
         try:
             _add_conversation_message(
                 ndb=ndb,
@@ -1019,7 +1045,9 @@ class NucliaMemory:
         if resource is None:
             # Delete all entries and facts for that session
             try:
-                self.kb.resource.delete(slug=_global_entries_slug(session_id))
+                self.kb.resource.delete(
+                    ndb=kwargs["ndb"], slug=_global_entries_slug(session_id)
+                )
             except NotFoundError:
                 pass
             return
@@ -1128,6 +1156,7 @@ class AsyncNucliaMemory:
         graph_extraction: bool | None = None,
         entity_defs: list[EntityDefinition] | None = None,
         examples: list[GraphExtractionExample] | None = None,
+        labels: list[str] | None = None,
         overwrite: bool = False,
         **kwargs,
     ) -> None:
@@ -1135,8 +1164,12 @@ class AsyncNucliaMemory:
 
         This method should be called once before using the memory to make sure
         the required background task is set up in the KB.
+
+        ``labels`` (``"labelset/label"``) restricts the task to conversation
+        fields of resources carrying any of those labels, so other conversation
+        fields in the KB are not processed as memory entries.
         """
-        kb_tasks = await self.tasks.list()
+        kb_tasks = await self.tasks.list(ndb=kwargs["ndb"])
         existing_task = next(
             (task for task in kb_tasks.configs if task.task.name == TaskName.MEMORY),
             None,
@@ -1144,15 +1177,13 @@ class AsyncNucliaMemory:
         if existing_task is None:
             # Configure the memory task for the first time
             await self.tasks.start(
+                ndb=kwargs["ndb"],
                 task_name=TaskName.MEMORY,
                 apply=ApplyOptions.NEW,
                 parameters=DataAugmentation(
                     name=self.task_ident,
                     on=ApplyTo.FIELD,
-                    filter=Filter(
-                        field_types=[FieldTypeName.CONVERSATION.abbreviation()],
-                        apply_to_agent_generated_fields=False,
-                    ),
+                    filter=_build_memory_task_filter(labels),
                     operations=[
                         Operation(
                             memory=MemoryOperation(
@@ -1177,7 +1208,8 @@ class AsyncNucliaMemory:
                 or examples is not None
             )
             llm_changes = llm_config is not None
-            if not op_changes and not llm_changes:
+            filter_changes = labels is not None
+            if not op_changes and not llm_changes and not filter_changes:
                 # Nothing to update, so we can skip the update
                 return
             # Check if the existing task has the same parameters
@@ -1193,6 +1225,7 @@ class AsyncNucliaMemory:
                 )
             )
             llm = llm_config or LLMConfig()
+            task_filter = _build_memory_task_filter(labels)
             existing_params = existing_task.parameters
             assert (
                 existing_params is not None and len(existing_params.operations) == 1
@@ -1202,6 +1235,8 @@ class AsyncNucliaMemory:
                 and existing_params.operations[0] != op
                 or llm_changes
                 and existing_params.llm != llm
+                or filter_changes
+                and existing_params.filter != task_filter
             ):
                 if not overwrite:
                     raise ValueError(
@@ -1214,7 +1249,10 @@ class AsyncNucliaMemory:
                         new_params.operations = [op]
                     if llm_changes:
                         new_params.llm = llm
+                    if filter_changes:
+                        new_params.filter = task_filter
                     await self.tasks.update(
+                        ndb=kwargs["ndb"],
                         task_id=existing_task.id,
                         task_name=TaskName.MEMORY,
                         parameters=new_params,
@@ -1233,6 +1271,7 @@ class AsyncNucliaMemory:
         ruuid, rslug = _uuid_or_slug(resource)
         try:
             ndbresource: NDBResource = await self.kb.resource.get(
+                ndb=kwargs["ndb"],
                 rid=ruuid,
                 slug=rslug,
                 show=[ResourceProperties.BASIC.value, ResourceProperties.ERRORS.value],
@@ -1389,7 +1428,7 @@ class AsyncNucliaMemory:
                 "Deleting an entire resource is irreversible. To confirm, set confirm=True."
             )
         try:
-            await self.kb.resource.delete(rid=ruuid, slug=rslug)
+            await self.kb.resource.delete(ndb=kwargs["ndb"], rid=ruuid, slug=rslug)
         except NotFoundError:
             raise ResourceNotFoundError(f"resource '{resource}' not found.")
 
@@ -1415,29 +1454,30 @@ class AsyncNucliaMemory:
             update_resource_args["title"] = title
         if summary:
             update_resource_args["summary"] = summary
-        if texts or urls:
-            if texts:
-                update_resource_args["texts"] = {
-                    fid: TextField(
-                        body=text,
-                        format=TextFormat.PLAIN,
-                    )
-                    for fid, text in texts.items()
-                }
-            if urls:
-                update_resource_args["links"] = {
-                    fid: LinkField(
-                        uri=url,
-                    )
-                    for fid, url in urls.items()
-                }
-            await self.kb.resource.update(**update_resource_args)
+        if texts:
+            update_resource_args["texts"] = {
+                fid: TextField(
+                    body=text,
+                    format=TextFormat.PLAIN,
+                )
+                for fid, text in texts.items()
+            }
+        if urls:
+            update_resource_args["links"] = {
+                fid: LinkField(
+                    uri=url,
+                )
+                for fid, url in urls.items()
+            }
+        if update_resource_args.keys() - base_args.keys():
+            await self.kb.resource.update(ndb=kwargs["ndb"], **update_resource_args)
         if file_paths:
             if ruuid is None:
-                ndbresource = await self.kb.resource.get(slug=rslug)
+                ndbresource = await self.kb.resource.get(ndb=kwargs["ndb"], slug=rslug)
                 ruuid = ndbresource.id
             for fid, path in file_paths.items():
                 await self.upload.file(
+                    ndb=kwargs["ndb"],
                     path=path,
                     rid=ruuid,
                     field_id=fid,
@@ -1477,10 +1517,11 @@ class AsyncNucliaMemory:
                 )
                 for fid, url in urls.items()
             }
-        resource_id = await self.kb.resource.create(**create_args)
+        resource_id = await self.kb.resource.create(ndb=kwargs["ndb"], **create_args)
         if file_paths is not None:
             for fid, path in file_paths.items():
                 await self.upload.file(
+                    ndb=kwargs["ndb"],
                     path=path,
                     rid=resource_id,
                     field=fid,
@@ -1500,6 +1541,8 @@ class AsyncNucliaMemory:
         reasoning: str | None = None,
         metadata: dict | None = None,
         entry_id: str | None = None,
+        timestamp: datetime | None = None,
+        resource_labels: list[str] | None = None,
         **kwargs,
     ) -> str:
         entry_id = entry_id or str(uuid.uuid4())
@@ -1510,14 +1553,16 @@ class AsyncNucliaMemory:
             ruuid, rslug = _uuid_or_slug(resource)
         else:
             ruuid = None
-            rslug = await _ensure_global_entries_resource(ndb, session_id)
+            rslug = await _ensure_global_entries_resource(
+                ndb, session_id, resource_labels
+            )
         entry_content = EntryContent(
             text=text,
             reasoning=reasoning,
             context=context,
             metadata=metadata,
         )
-        message = _build_entry_message(entry_id, entry_content)
+        message = _build_entry_message(entry_id, entry_content, timestamp)
         try:
             await _add_conversation_message(
                 ndb=ndb,
@@ -1892,7 +1937,9 @@ class AsyncNucliaMemory:
         if resource is None:
             # Delete all global entries and facts for that session
             try:
-                await self.kb.resource.delete(slug=_global_entries_slug(session_id))
+                await self.kb.resource.delete(
+                    ndb=kwargs["ndb"], slug=_global_entries_slug(session_id)
+                )
             except NotFoundError:
                 pass
             return

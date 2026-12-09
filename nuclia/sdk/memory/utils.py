@@ -9,6 +9,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, AsyncGenerator, Awaitable, Iterator, Union, cast, overload
 
+from nuclia_models.worker.proto import Filter
 from nucliadb_models import (
     CreateResourcePayload,
     filters,
@@ -30,6 +31,7 @@ from nucliadb_models.conversation import (
     MessageFormat,
     MessageType,
 )
+from nucliadb_models.metadata import UserClassification, UserMetadata
 from nucliadb_models.resource import ConversationFieldData, ResourceField
 from nucliadb_models.resource import Resource as NDBResource
 from nucliadb_models.search import (
@@ -877,50 +879,86 @@ def _resolve_resource_location(
     return None, _global_entries_slug(session_id)
 
 
-@overload
-def _ensure_global_entries_resource(ndb: NucliaDBClient, session_id: str) -> str: ...
+def _parse_labels(labels: list[str] | None) -> list[UserClassification]:
+    """Parse ``"labelset/label"`` strings into user classifications."""
+    classifications = []
+    for value in labels or []:
+        labelset, sep, label = value.partition("/")
+        if not sep or not labelset or not label:
+            raise ValueError(
+                f"Invalid label {value!r}: expected the format 'labelset/label'."
+            )
+        classifications.append(UserClassification(labelset=labelset, label=label))
+    return classifications
+
+
+def _build_memory_task_filter(labels: list[str] | None) -> Filter:
+    """Filter for the memory task: conversation fields, optionally limited to labelled resources."""
+    _parse_labels(labels)  # validate format
+    return Filter(
+        field_types=[FieldTypeName.CONVERSATION.abbreviation()],
+        labels=labels or [],
+        apply_to_agent_generated_fields=False,
+    )
+
+
+def _global_entries_resource_payload(
+    session_id: str, labels: list[str] | None
+) -> CreateResourcePayload:
+    return CreateResourcePayload(
+        title=f"Memory global entries - {session_id}",
+        slug=_global_entries_slug(session_id),
+        usermetadata=UserMetadata(classifications=_parse_labels(labels)),
+    )
 
 
 @overload
 def _ensure_global_entries_resource(
-    ndb: AsyncNucliaDBClient, session_id: str
+    ndb: NucliaDBClient, session_id: str, labels: list[str] | None = None
+) -> str: ...
+
+
+@overload
+def _ensure_global_entries_resource(
+    ndb: AsyncNucliaDBClient, session_id: str, labels: list[str] | None = None
 ) -> Awaitable[str]: ...
 
 
 def _ensure_global_entries_resource(
-    ndb: NucliaDBClient | AsyncNucliaDBClient, session_id: str
+    ndb: NucliaDBClient | AsyncNucliaDBClient,
+    session_id: str,
+    labels: list[str] | None = None,
 ) -> str | Awaitable[str]:
     """
     Ensure the per-session global-entries resource exists, creating it if necessary.
+    ``labels`` are only applied when the resource is created.
     Returns the resource slug.
     """
     if isinstance(ndb, AsyncNucliaDBClient):
-        return _ensure_global_entries_resource_async(ndb, session_id)
-    return _ensure_global_entries_resource_sync(ndb, session_id)
+        return _ensure_global_entries_resource_async(ndb, session_id, labels)
+    return _ensure_global_entries_resource_sync(ndb, session_id, labels)
 
 
-def _ensure_global_entries_resource_sync(ndb: NucliaDBClient, session_id: str) -> str:
+def _ensure_global_entries_resource_sync(
+    ndb: NucliaDBClient, session_id: str, labels: list[str] | None
+) -> str:
     slug = _global_entries_slug(session_id)
     if not ndb.ndb.exists_resource_by_slug(kbid=ndb.kbid, slug=slug):
         ndb.ndb.create_resource(
             kbid=ndb.kbid,
-            content=CreateResourcePayload(
-                title=f"Memory global entries - {session_id}", slug=slug
-            ),
+            content=_global_entries_resource_payload(session_id, labels),
         )
     return slug
 
 
 async def _ensure_global_entries_resource_async(
-    ndb: AsyncNucliaDBClient, session_id: str
+    ndb: AsyncNucliaDBClient, session_id: str, labels: list[str] | None
 ) -> str:
     slug = _global_entries_slug(session_id)
     if not await ndb.ndb.exists_resource_by_slug(kbid=ndb.kbid, slug=slug):
         await ndb.ndb.create_resource(
             kbid=ndb.kbid,
-            content=CreateResourcePayload(
-                title=f"Memory global entries - {session_id}", slug=slug
-            ),
+            content=_global_entries_resource_payload(session_id, labels),
         )
     return slug
 
@@ -1169,10 +1207,14 @@ def _build_list_resources_catalog_request(
     )
 
 
-def _build_entry_message(entry_id: str, entry_content: EntryContent) -> InputMessage:
+def _build_entry_message(
+    entry_id: str,
+    entry_content: EntryContent,
+    timestamp: datetime | None = None,
+) -> InputMessage:
     """Build the InputMessage that wraps a memory entry for storage in a conversation field."""
     return InputMessage(
-        timestamp=datetime.now(tz=timezone.utc),
+        timestamp=timestamp or datetime.now(tz=timezone.utc),
         ident=entry_id,
         type=MessageType.UNSET,
         content=InputMessageContent(
