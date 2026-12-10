@@ -1,5 +1,7 @@
 # Changelog
 
+## 4.16.0 (2026-12-10)
+
 ## 4.15.3 (2026-12-09)
 
 - Retry PyPI publish for `4.15.2` (previous publish failed with transient Sigstore HTTP 502 after tag creation)
