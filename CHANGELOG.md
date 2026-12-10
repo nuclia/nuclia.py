@@ -1,5 +1,16 @@
 # Changelog
 
+## 4.16.0 (2026-12-10)
+
+### New Features
+
+- memory: `remember(timestamp=..., resource_labels=[...])` and `initialize(labels=[...])` (#303)
+
+### Bug Fixes
+
+- memory: resource, upload and task calls honour an explicit `url`/`ndb` instead of falling back to the default KB (#303)
+- memory: `update_resource` applies title/summary-only updates (#303)
+
 ## 4.15.3 (2026-12-09)
 
 - Retry PyPI publish for `4.15.2` (previous publish failed with transient Sigstore HTTP 502 after tag creation)
