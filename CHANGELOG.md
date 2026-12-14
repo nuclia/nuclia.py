@@ -1,5 +1,9 @@
 # Changelog
 
+## 4.16.1 (2026-12-14)
+
+- Security: update `nucliadb-sdk` to replace the transitive `orjson` dependency with `meteorjson` (#305).
+
 ## 4.16.0 (2026-12-10)
 
 ### New Features
